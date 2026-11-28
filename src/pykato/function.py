@@ -11,6 +11,7 @@ from skimage.restoration import unwrap_phase
 from PIL import Image, ImageDraw, ImageFont
 from importlib.resources import files
 import datetime
+from scipy.ndimage import shift as nd_shift, rotate as nd_rotate
 
 
 def generate_coordinates(shape: tuple[int, int], offset: tuple[float, float] | None = None, cartesian: bool = False, polar: bool = False) -> tuple[np.ndarray, ...]:
@@ -918,3 +919,44 @@ def spline_root_finder(xdata, ydata, k, y_target) -> np.ndarray:
     pp = PPoly.from_spline(spl)
     roots = pp.solve(y_target, extrapolate=False)
     return roots
+
+
+def pad_masked_array(marray: np.ma.MaskedArray, shape: tuple[int, int]):
+    padded_data = np.pad(marray.data, ((shape[0] - marray.shape[0], 0), (shape[1] - marray.shape[1], 0)), constant_values=np.nan)
+    padded_mask = np.pad(np.ma.getmaskarray(marray), ((shape[0] - marray.shape[0], 0), (shape[1] - marray.shape[1], 0)), constant_values=True)
+    return np.ma.array(padded_data, mask=padded_mask)
+
+
+def crop_masked_array(marray: np.ma.MaskedArray) -> np.ma.MaskedArray:
+    """Crop a masked array to the bounding box of its unmasked data (any ndim)."""
+    valid = ~np.ma.getmaskarray(marray)
+    if not valid.any():
+        return marray[tuple(slice(0, 0) for _ in range(marray.ndim))]  # fully masked → empty
+
+    slices = []
+    for axis in range(marray.ndim):
+        other_axes = tuple(i for i in range(marray.ndim) if i != axis)
+        idx = np.flatnonzero(valid.any(axis=other_axes))
+        slices.append(slice(idx[0], idx[-1] + 1))
+    return marray[tuple(slices)]
+
+
+def shift_masked_array(marray: np.ma.MaskedArray, shift: tuple[float, float]) -> np.ma.MaskedArray:
+    mask = np.ma.getmaskarray(marray)
+    data = np.ma.filled(marray.astype(float), 0.0)
+
+    shift_data = nd_shift(data, shift, order=1, cval=0.0)
+    shift_mask = nd_shift(mask.astype(float), shift, order=1, cval=1.0)
+
+    return np.ma.masked_array(shift_data, mask=shift_mask.astype(bool))
+
+
+def rotate_masked_array(marray: np.ma.MaskedArray, angle: float) -> np.ma.MaskedArray:
+    """Rotate a masked array counter-clockwise by angle (degrees) about its center, keeping its shape."""
+    mask = np.ma.getmaskarray(marray)
+    data = np.ma.filled(marray.astype(float), 0.0)
+
+    rotate_data = nd_rotate(data, angle, reshape=False, order=1, mode="constant", cval=0.0)
+    rotate_mask = nd_rotate(mask.astype(float), angle, reshape=False, order=1, mode="constant", cval=1.0)
+
+    return np.ma.masked_array(rotate_data, mask=rotate_mask > 0)
