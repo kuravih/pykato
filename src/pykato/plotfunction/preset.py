@@ -669,6 +669,14 @@ def ImageGrid_Colorbar_Preset(images: list[NDArray[np.float64]], figure: Figure 
     # -----------------------------------------------------------------------------------------------------------------
 
     # -----------------------------------------------------------------------------------------------------------------
+    def _set_extent(*args, **kwargs) -> None:
+        for imshow_axesimage in imshow_AxesImage_list:
+            imshow_axesimage.set_extent(*args, **kwargs)
+
+    figure.set_extent = _set_extent
+    # -----------------------------------------------------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------------------------------------------------
     def _get_imshow_axes_list() -> list[Axes]:
         return imshow_Axes_list
 
