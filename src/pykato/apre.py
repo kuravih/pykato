@@ -9,6 +9,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .zernike import zernike_remove
+
 ABERRATIONS = ("tilt", "power", "astigmatism", "coma", "spherical")
 ANGLED = ("tilt", "astigmatism", "coma")
 
@@ -30,9 +32,23 @@ def _read(g: h5py.Group, key: str, default=None):
 
 
 def _read_dict(g: h5py.Group, key: str) -> dict:
+    """Datasets of a subgroup; unit names stored as uint8 character arrays are decoded to str."""
     if key not in g:
         return {}
-    return {k: _read(g[key], k) for k in g[key] if isinstance(g[key][k], h5py.Dataset)}
+    out = {}
+    for k in g[key]:
+        if isinstance(g[key][k], h5py.Dataset):
+            v = _read(g[key], k)
+            out[k] = bytes(v).decode("latin-1") if isinstance(v, np.ndarray) and v.dtype == np.uint8 and v.ndim == 1 else v
+    return out
+
+
+def _length_scales(g: h5py.Group) -> dict[str, float]:
+    """unitstore/length table: unit abbreviation -> metres per unit."""
+    if "unitstore" not in g or "length" not in g["unitstore"]:
+        return {}
+    ls = g["unitstore"]["length"]
+    return {k: float(_read(ls[k], "scale")) for k in ls if isinstance(ls[k], h5py.Group) and "scale" in ls[k]}
 
 
 @dataclass
@@ -43,15 +59,112 @@ class Axis:
     data_units: dict[str, str] = field(default_factory=dict)
     display_units: dict[str, str] = field(default_factory=dict)
     unit_dimensions: dict[str, float] = field(default_factory=dict)
+    length_scales: dict[str, float] = field(default_factory=dict)  # length unit -> metres, e.g. {'fr': 1.582e-07, 'pix': 6.9e-06}
 
     @classmethod
     def from_group(cls, g: h5py.Group) -> Axis:
         pt = g["pixeltransform"]
-        return cls(origin=_read(g, "origin", 0.0), pixel_origin=_read(pt, "origin", 0.0), pixel_scale=_read(pt, "scale", 1.0), data_units=_read_dict(g, "dataunits"), display_units=_read_dict(g, "displayunits"), unit_dimensions=_read_dict(g, "unitdimensions"))
+        return cls(origin=_read(g, "origin", 0.0), pixel_origin=_read(pt, "origin", 0.0), pixel_scale=_read(pt, "scale", 1.0), data_units=_read_dict(g, "dataunits"), display_units=_read_dict(g, "displayunits"), unit_dimensions=_read_dict(g, "unitdimensions"), length_scales=_length_scales(g))
+
+    @property
+    def length_scale(self) -> float:
+        """Metres per data unit of length along this axis (e.g. per fringe for the z axis, per pixel for x/y)."""
+        return self.length_scales[self.data_units["length"]]
 
     def coords(self, n: int, pixel_size: float = 1.0) -> np.ndarray:
         """Physical coordinate of each of n pixels along this axis."""
         return (np.arange(n) - self.pixel_origin) * self.pixel_scale * pixel_size
+
+
+# ---------------------------------------------------------------- masks
+
+
+def _bool(e: ET.Element, tag: str) -> bool:
+    return (e.findtext(tag) or "").strip() == "true"
+
+
+_MASKOBJECT_COMMON = {"name", "description", "id", "childid", "enabled", "alignmentfeature", "maskingelement", "inverted", "maskbits", "terms", "removable", "floating", "rotationangle", "translationx", "translationy", "scale", "children"}
+
+
+@dataclass
+class MaskObject:
+    """A node of a REVEAL mask tree (<maskobject> XML, as in .mask files and the 'mask' keys of an .rvl).
+
+    Leaves are shapes (e.g. 'circle'), inner nodes combine their children ('maskor' = union, 'maskxor' = exclusive or).
+    Child translations are relative to the parent. Coordinates are pixel indices (x = column, y = row).
+    A shape masks out its interior; 'inverted' masks out the exterior instead.
+    """
+
+    type: str
+    name: str = ""
+    id: str = ""
+    enabled: bool = True
+    inverted: bool = False
+    maskbits: int = 255
+    alignment_feature: bool = False
+    masking_element: bool = True
+    rotation_angle: float = 0.0
+    translation: tuple[float, float] = (0.0, 0.0)
+    scale: float = 1.0
+    params: dict[str, str] = field(default_factory=dict)  # shape-specific fields, e.g. {'radius': '497.826'}
+    children: list[MaskObject] = field(default_factory=list)
+
+    @classmethod
+    def from_element(cls, e: ET.Element) -> MaskObject:
+        ch = e.find("children")
+        return cls(type=e.get("type", ""), name=e.findtext("name", ""), id=e.findtext("id", ""), enabled=_bool(e, "enabled"), inverted=_bool(e, "inverted"), maskbits=int(_f(e, "maskbits", 255)), alignment_feature=_bool(e, "alignmentfeature"), masking_element=_bool(e, "maskingelement"), rotation_angle=_f(e, "rotationangle", 0.0), translation=(_f(e, "translationx", 0.0), _f(e, "translationy", 0.0)), scale=_f(e, "scale", 1.0), params={c.tag: (c.text or "") for c in e if c.tag not in _MASKOBJECT_COMMON}, children=[cls.from_element(c) for c in ch.findall("maskobject")] if ch is not None else [])
+
+    @classmethod
+    def parse(cls, xml: str | bytes) -> MaskObject:
+        return cls.from_element(ET.fromstring(xml))
+
+    @classmethod
+    def load(cls, path: str | Path) -> MaskObject:
+        """Read a REVEAL .mask file."""
+        return cls.parse(Path(path).read_bytes())
+
+    @property
+    def is_empty(self) -> bool:
+        """True for a combiner with no children (masks nothing)."""
+        return self.type in ("maskor", "maskxor") and not self.children
+
+    def masked(self, shape: tuple[int, int]) -> np.ndarray:
+        """Boolean (H, W) array, True where this mask excludes the pixel."""
+        yy, xx = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float64)
+        return self._masked(xx, yy, 0.0, 0.0)
+
+    def _masked(self, xx: np.ndarray, yy: np.ndarray, ox: float, oy: float) -> np.ndarray:
+        if not self.enabled:
+            return np.zeros(xx.shape, dtype=bool)
+        cx, cy = ox + self.translation[0], oy + self.translation[1]
+        if self.type in ("maskor", "maskxor"):
+            if self.rotation_angle != 0 and any(c.translation != (0.0, 0.0) for c in self.children):
+                raise NotImplementedError("rotated mask groups are not supported yet")
+            m = np.zeros(xx.shape, dtype=bool)
+            for c in self.children:
+                cm = c._masked(xx, yy, cx, cy)
+                m = (m | cm) if self.type == "maskor" else (m ^ cm)
+        elif self.type == "circle":
+            m = np.hypot(xx - cx, yy - cy) < float(self.params["radius"]) * self.scale
+        else:
+            raise NotImplementedError(f"mask shape '{self.type}' is not supported yet")
+        return ~m if self.inverted else m
+
+
+def _find_masks(tree: ET.Element, labels: dict[str, str]) -> dict[str, MaskObject]:
+    """All <maskobject> values in a key/value tree, keyed '<analysis label>/<key path>'."""
+    out = {}
+
+    def rec(e: ET.Element, path: list[str]):
+        for k in e.findall("key"):
+            p = path + [k.get("name", "")]
+            v = k.findtext("value") or ""
+            if "<maskobject" in v:
+                out["/".join([labels.get(p[0], p[0])] + p[1:])] = MaskObject.parse(v)
+            rec(k, p)
+
+    rec(tree, [])
+    return out
 
 
 @dataclass
@@ -77,6 +190,11 @@ class Result:
     @property
     def phase(self) -> np.ndarray:
         return self.data[0]
+
+    @property
+    def mask_object(self) -> MaskObject | None:
+        """The geometric mask attached to this result (mask_tree is a base64 copy of the same XML)."""
+        return MaskObject.parse(self.mask_xml) if self.mask_xml else None
 
     def valid(self, maskbits: int | None = None) -> np.ndarray:
         """True where the pixel is NOT masked out (mask bits mark invalid pixels)."""
@@ -197,6 +315,24 @@ class Aberrations:
         kw |= {f"{a}_angle": _num(raw, prefix + a + "angle") for a in ANGLED}
         return cls(**kw)
 
+    # Component helpers for the Zernike sets (ZernikeFit.zernike / input_zernike), whose angles are those of the
+    # (cos mθ, sin mθ) coefficient pair in pixel coordinates. The Seidel set uses half the astigmatism angle.
+
+    @property
+    def tilt_xy(self) -> tuple[float, float]:
+        a = np.radians(self.tilt_angle)
+        return self.tilt * np.cos(a), self.tilt * np.sin(a)
+
+    @property
+    def astigmatism_0_45(self) -> tuple[float, float]:
+        a = np.radians(self.astigmatism_angle)
+        return self.astigmatism * np.cos(a), self.astigmatism * np.sin(a)
+
+    @property
+    def coma_xy(self) -> tuple[float, float]:
+        a = np.radians(self.coma_angle)
+        return self.coma * np.cos(a), self.coma * np.sin(a)
+
 
 @dataclass
 class ZernikeFit:
@@ -247,6 +383,7 @@ class MeasurementFile:
     stats: SurfaceStats | None = None
     zernike: ZernikeFit | None = None
     pvq: PVqSettings | None = None
+    masks: dict[str, MaskObject] = field(default_factory=dict)  # non-empty analysis masks, '<class>/<key path>' -> mask
 
     @classmethod
     def load(cls, path: str | Path) -> MeasurementFile:
@@ -263,7 +400,10 @@ class MeasurementFile:
                 raw = _node(tree, guid) if tree is not None and guid else {}
                 return parser(raw) if raw else None
 
-            return cls(path=path, commondata=_read(f, "commondata", ""), graph=graph, inittree=inittree, nodes=nodes, stats=parsed("aox::BasicInterfStatsAnalysis", SurfaceStats.from_raw), zernike=parsed("aox::ZernikeFitAnalysis", ZernikeFit.from_raw), pvq=parsed("aox::PVqAnalysis", PVqSettings.from_raw), main=Result.from_group(f["mainresult"]), root=Analysis.from_group(f["rootanalysis"]), analyses=analyses)
+            labels = {guid: name for name, guid in nodes.items()}
+            masks = {k: m for k, m in _find_masks(tree, labels).items() if not m.is_empty} if tree is not None else {}
+
+            return cls(path=path, commondata=_read(f, "commondata", ""), graph=graph, inittree=inittree, nodes=nodes, masks=masks, stats=parsed("aox::BasicInterfStatsAnalysis", SurfaceStats.from_raw), zernike=parsed("aox::ZernikeFitAnalysis", ZernikeFit.from_raw), pvq=parsed("aox::PVqAnalysis", PVqSettings.from_raw), main=Result.from_group(f["mainresult"]), root=Analysis.from_group(f["rootanalysis"]), analyses=analyses)
 
     def config(self, *keys: str) -> str | None:
         """Raw string value at a key path in commondata, e.g. config('measurementconfig', 'pixelsize')."""
@@ -274,6 +414,31 @@ class MeasurementFile:
                 return None
         v = node.find("value")
         return v.text if v is not None else None
+
+    ZERNIKE_MASK_KEY = "aox::ZernikeFitAnalysis/removedsurface/mask"
+
+    def fit_mask(self) -> np.ndarray:
+        """Boolean (H, W), True for pixels the Zernike fit uses: valid data inside the Zernike Fit aperture mask."""
+        valid = self.main.valid()
+        mask = self.masks.get(self.ZERNIKE_MASK_KEY)
+        return valid & ~mask.masked(valid.shape) if mask is not None else valid
+
+    def remove_terms(self, piston: bool = True, tilt: bool = True, power: bool = True, crop: bool = True) -> np.ndarray:
+        """Surface in nm with piston / tilt / power removed, NaN outside fit_mask() (or outside valid data if crop=False).
+
+        The terms (Fringe Z1..Z4) are least-squares fitted over fit_mask() on REVEAL's Zernike unit circle,
+        which reproduces REVEAL's Zernike Fit coefficients and residual PV/RMS when all three are removed.
+        With crop=False the fitted terms are still fitted over fit_mask() but subtracted from every valid pixel.
+        """
+        if self.zernike is None:
+            raise ValueError("file has no Zernike Fit to take the unit circle from")
+        r, sel = self.main, self.fit_mask()
+        terms = [j for j, on in ((1, piston), (2, tilt), (3, tilt), (4, power)) if on]  # Fringe Z1..Z4
+        surface = r.phase.astype(np.float64)
+        if terms:
+            residual, _ = zernike_remove(surface, terms, center=self.zernike.unit_circle_center, radius=self.zernike.data_diameter / 2, mask=~sel, ordering="fringe")
+            surface = residual.data
+        return np.where(sel if crop else r.valid(), surface * r.z.length_scale * 1e9, np.nan)
 
     @property
     def wavelength(self) -> float:
