@@ -1,4 +1,15 @@
-"""Dataclass wrapper for apre reveal .rvl measurement files."""
+"""Dataclass wrapper for APRE REVEAL .rvl measurement files.
+
+An .rvl file is HDF5. Top-level XML strings (commondata, graph, inittree) hold the measurement configuration,
+the analysis pipeline and the analyses' settings / scalar outputs; HDF5 groups hold the result arrays
+(mainresult, rootanalysis and one '{GUID}' group per analysis node).
+
+Typical use::
+
+    m = MeasurementFile.load("measurement.rvl")
+    surface_nm = m.remove_terms()          # piston / tilt / power removed, NaN outside the fit aperture
+    m.stats.pv, m.zernike.seidel.coma      # values computed by REVEAL
+"""
 
 from __future__ import annotations
 
@@ -53,6 +64,12 @@ def _length_scales(g: h5py.Group) -> dict[str, float]:
 
 @dataclass
 class Axis:
+    """Calibration of one result axis (xaxis / yaxis / zaxis group).
+
+    For x/y, pixel_origin and pixel_scale map pixel index to data units; for z, data values are in
+    data_units['length'] (e.g. fringes) and length_scale converts them to metres.
+    """
+
     origin: float
     pixel_origin: float
     pixel_scale: float
@@ -63,6 +80,7 @@ class Axis:
 
     @classmethod
     def from_group(cls, g: h5py.Group) -> Axis:
+        """Read an axis group (must contain 'pixeltransform')."""
         pt = g["pixeltransform"]
         return cls(origin=_read(g, "origin", 0.0), pixel_origin=_read(pt, "origin", 0.0), pixel_scale=_read(pt, "scale", 1.0), data_units=_read_dict(g, "dataunits"), display_units=_read_dict(g, "displayunits"), unit_dimensions=_read_dict(g, "unitdimensions"), length_scales=_length_scales(g))
 
@@ -80,6 +98,7 @@ class Axis:
 
 
 def _bool(e: ET.Element, tag: str) -> bool:
+    """True if the child element's text is 'true'."""
     return (e.findtext(tag) or "").strip() == "true"
 
 
@@ -111,11 +130,13 @@ class MaskObject:
 
     @classmethod
     def from_element(cls, e: ET.Element) -> MaskObject:
+        """Build the mask tree rooted at a <maskobject> element."""
         ch = e.find("children")
         return cls(type=e.get("type", ""), name=e.findtext("name", ""), id=e.findtext("id", ""), enabled=_bool(e, "enabled"), inverted=_bool(e, "inverted"), maskbits=int(_f(e, "maskbits", 255)), alignment_feature=_bool(e, "alignmentfeature"), masking_element=_bool(e, "maskingelement"), rotation_angle=_f(e, "rotationangle", 0.0), translation=(_f(e, "translationx", 0.0), _f(e, "translationy", 0.0)), scale=_f(e, "scale", 1.0), params={c.tag: (c.text or "") for c in e if c.tag not in _MASKOBJECT_COMMON}, children=[cls.from_element(c) for c in ch.findall("maskobject")] if ch is not None else [])
 
     @classmethod
     def parse(cls, xml: str | bytes) -> MaskObject:
+        """Parse <maskobject> XML text."""
         return cls.from_element(ET.fromstring(xml))
 
     @classmethod
@@ -134,6 +155,7 @@ class MaskObject:
         return self._masked(xx, yy, 0.0, 0.0)
 
     def _masked(self, xx: np.ndarray, yy: np.ndarray, ox: float, oy: float) -> np.ndarray:
+        """Recursive helper for masked(); (ox, oy) is the parent's accumulated translation."""
         if not self.enabled:
             return np.zeros(xx.shape, dtype=bool)
         cx, cy = ox + self.translation[0], oy + self.translation[1]
@@ -169,6 +191,8 @@ def _find_masks(tree: ET.Element, labels: dict[str, str]) -> dict[str, MaskObjec
 
 @dataclass
 class Result:
+    """A REVEAL result group: data arrays, pixel mask, attached XML (mask, filters, ...) and axis calibrations."""
+
     data: np.ndarray  # float32 (n, H, W)
     mask: np.ndarray  # uint8 (H, W)
     mask_tree: bytes
@@ -184,11 +208,13 @@ class Result:
 
     @classmethod
     def from_group(cls, g: h5py.Group) -> Result:
+        """Read a result group (e.g. 'mainresult')."""
         mt = _read(g, "mask_tree")
         return cls(data=_read(g, "inputdata"), mask=_read(g, "inheritedmask"), mask_tree=bytes(mt) if mt is not None else b"", valuetree=_read(g, "valuetree", ""), mask_xml=_read(g, "mask_string", ""), filters_xml=_read(g, "filter_string", ""), features_xml=_read(g, "feature_string", ""), fiducials_xml=_read(g, "fiducials_string", ""), exportformat=_read(g, "exportformat", 0), x=Axis.from_group(g["xaxis"]), y=Axis.from_group(g["yaxis"]), z=Axis.from_group(g["zaxis"]))
 
     @property
     def phase(self) -> np.ndarray:
+        """First data plane (H, W), in z-axis data units (see z.length_scale)."""
         return self.data[0]
 
     @property
@@ -212,6 +238,8 @@ class Result:
 
 @dataclass
 class Analysis:
+    """An analysis node group ('rootanalysis' or '{GUID}'): its metadata plus its main and array results."""
+
     name: str
     class_name: str
     description: str
@@ -228,6 +256,7 @@ class Analysis:
 
     @classmethod
     def from_group(cls, g: h5py.Group) -> Analysis:
+        """Read an analysis group (must contain 'mainresult' and 'resultarray')."""
         return cls(name=_read(g, "name", ""), class_name=_read(g, "class", ""), description=_read(g, "description", ""), dataid=_read(g, "dataid", 0), enabled=bool(_read(g, "enabled", 0)), scriptid=_read(g, "scriptid", ""), maskbits=_read(g, "maskbits", 0), prototype=bool(_read(g, "prototype", 0)), inputresultname=_read(g, "inputresultname", ""), showonlyaveraged=bool(_read(g, "showonlyaveraged", 0)), usevalidators=bool(_read(g, "usevalidators", 0)), mainresult=Result.from_group(g["mainresult"]), resultarray=Result.from_group(g["resultarray"]))
 
 
@@ -235,12 +264,15 @@ class Analysis:
 
 
 def _f(e: ET.Element, tag: str, default=None):
+    """Child element's text as float, or default if the child is missing."""
     t = e.findtext(tag)
     return default if t is None else float(t)
 
 
 @dataclass
 class UnitizedValue:
+    """A REVEAL <unitizedvalue>: a number with offset, tolerances and the unit dimension it is expressed in."""
+
     value: float
     offset: float = 0.0
     tolerance_type: int = 0
@@ -251,6 +283,7 @@ class UnitizedValue:
 
     @classmethod
     def parse(cls, xml: str) -> UnitizedValue:
+        """Parse <unitizedvalue> XML text."""
         e = ET.fromstring(xml)
         ud = e.find("unitdimension")
         return cls(value=_f(e, "value"), offset=_f(e, "offset", 0.0), tolerance_type=int(_f(e, "tolerancetype", 0)), low_tolerance=_f(e, "lowtolerance", 0.0), high_tolerance=_f(e, "hightolerance", 0.0), unit_dimension={c.tag: float(c.text) for c in ud} if ud is not None else {}, modified=e.findtext("modified"))
@@ -265,11 +298,13 @@ def _node(tree: ET.Element, guid: str) -> dict[str, str | None]:
 
 
 def _uv(raw: dict, key: str) -> UnitizedValue | None:
+    """raw[key] parsed as a UnitizedValue, or None if missing or not XML."""
     t = raw.get(key)
     return UnitizedValue.parse(t) if t and t.lstrip().startswith("<") else None
 
 
 def _num(raw: dict, key: str) -> float | None:
+    """The .value of raw[key] as a UnitizedValue, or None."""
     u = _uv(raw, key)
     return None if u is None else u.value
 
@@ -293,6 +328,7 @@ class SurfaceStats:
 
     @classmethod
     def from_raw(cls, raw: dict) -> SurfaceStats:
+        """Build from the node's raw key -> value text (see _node)."""
         u = {k: _uv(raw, k) for k in raw}
         v = {k: x.value for k, x in u.items() if x is not None}
         return cls(pv=v["pv"], rms=v["rms"], mean=v["mean"], absmean=v["absmean"], peak=v["peak"], valley=v["valley"], num_valid_points=int(v["numvalidpoints"]), data_width=int(v["datawidth"]), data_height=int(v["dataheight"]), x_range=(int(v["xdatastart"]), int(v["xdataend"])), y_range=(int(v["ydatastart"]), int(v["ydataend"])), raw={k: x for k, x in u.items() if x is not None})
@@ -300,6 +336,11 @@ class SurfaceStats:
 
 @dataclass
 class Aberrations:
+    """Grouped aberration magnitudes (vertical data units) with angles in degrees, as reported by REVEAL.
+
+    These are not per-term Zernike coefficients; refit with pykato.zernike.zernike_fit for those.
+    """
+
     tilt: float
     tilt_angle: float
     power: float
@@ -311,6 +352,7 @@ class Aberrations:
 
     @classmethod
     def from_raw(cls, raw: dict, prefix: str) -> Aberrations:
+        """Read '<prefix><aberration>' and '<prefix><aberration>angle' keys, prefix in ('zernike', 'inputzernike', 'seidel')."""
         kw = {a: _num(raw, prefix + a) for a in ABERRATIONS}
         kw |= {f"{a}_angle": _num(raw, prefix + a + "angle") for a in ANGLED}
         return cls(**kw)
@@ -320,22 +362,30 @@ class Aberrations:
 
     @property
     def tilt_xy(self) -> tuple[float, float]:
+        """(x, y) tilt components: Fringe Z2, Z3."""
         a = np.radians(self.tilt_angle)
         return self.tilt * np.cos(a), self.tilt * np.sin(a)
 
     @property
     def astigmatism_0_45(self) -> tuple[float, float]:
+        """(0°, 45°) astigmatism components: Fringe Z5, Z6."""
         a = np.radians(self.astigmatism_angle)
         return self.astigmatism * np.cos(a), self.astigmatism * np.sin(a)
 
     @property
     def coma_xy(self) -> tuple[float, float]:
+        """(x, y) coma components: Fringe Z7, Z8."""
         a = np.radians(self.coma_angle)
         return self.coma * np.cos(a), self.coma * np.sin(a)
 
 
 @dataclass
 class ZernikeFit:
+    """ZernikeFitAnalysis settings and outputs: fit unit circle, removed terms and grouped aberrations.
+
+    The file stores no per-term coefficients; the grouped values agree with a 9-term Fringe fit.
+    """
+
     num_terms: int
     removed_terms: list[bool]
     data_diameter: float  # pixels
@@ -348,6 +398,7 @@ class ZernikeFit:
 
     @classmethod
     def from_raw(cls, raw: dict) -> ZernikeFit:
+        """Build from the node's raw key -> value text (see _node)."""
         n = int(raw.get("numterms") or 0)
         rt = [t.strip() == "true" for t in (raw.get("removeterms") or "").split(",") if t]
         return cls(num_terms=n, removed_terms=rt[:n], data_diameter=_num(raw, "datadiameter"), unit_circle_center=(_num(raw, "unitcirclecenterx"), _num(raw, "unitcirclecentery")), power_deviation=_num(raw, "powerdeviation"), input_power_deviation=_num(raw, "inputpowerdeviation"), zernike=Aberrations.from_raw(raw, "zernike"), input_zernike=Aberrations.from_raw(raw, "inputzernike"), seidel=Aberrations.from_raw(raw, "seidel"))
@@ -355,11 +406,14 @@ class ZernikeFit:
 
 @dataclass
 class PVqSettings:
+    """PVqAnalysis settings: target quantile and histogram bin count."""
+
     target_q: float
     bin_count: int
 
     @classmethod
     def from_raw(cls, raw: dict) -> PVqSettings:
+        """Build from the node's raw key -> value text (see _node)."""
         return cls(target_q=float(raw["targetq"]), bin_count=int(raw["bincount"]))
 
 
@@ -372,6 +426,11 @@ def _graph_nodes(graph_xml: str) -> dict[str, str]:
 
 @dataclass
 class MeasurementFile:
+    """A loaded .rvl file: raw XML trees, main result, analysis nodes and the parsed analysis outputs.
+
+    stats / zernike / pvq are None when the file has no node of that analysis class.
+    """
+
     path: Path
     commondata: str
     graph: str
@@ -387,6 +446,7 @@ class MeasurementFile:
 
     @classmethod
     def load(cls, path: str | Path) -> MeasurementFile:
+        """Read an .rvl file; everything is loaded into memory and the file is closed."""
         path = Path(path)
         with h5py.File(path, "r") as f:
             analyses = {k: Analysis.from_group(f[k]) if "class" in f[k] else None for k in f if k.startswith("{")}
@@ -396,6 +456,7 @@ class MeasurementFile:
             tree = ET.fromstring(inittree) if inittree else None
 
             def parsed(cls_name, parser):
+                """Apply parser to the inittree node of analysis class cls_name, or None if absent."""
                 guid = nodes.get(cls_name)
                 raw = _node(tree, guid) if tree is not None and guid else {}
                 return parser(raw) if raw else None
@@ -442,8 +503,10 @@ class MeasurementFile:
 
     @property
     def wavelength(self) -> float:
+        """Measurement wavelength from commondata/measurementconfig, as stored."""
         return float(self.config("measurementconfig", "wavelength"))
 
     @property
     def pixel_size(self) -> float:
+        """Camera pixel size from commondata/measurementconfig, as stored."""
         return float(self.config("measurementconfig", "pixelsize"))

@@ -7,6 +7,7 @@ src/pykato.egg-info/
 **/temp
 .vscode/settings.json
 tests/output/
+tests/data/
 src/pykato/py.typed
 
 push.sh
