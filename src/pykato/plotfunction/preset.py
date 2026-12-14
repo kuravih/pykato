@@ -72,7 +72,7 @@ def monkeypatch_AxesImage_cmap_norm(axesImage: AxesImage):
     axesImage.set_cmap_norm = _set_cmap_norm
 
 
-def Imshow_Preset(image: NDArray[np.float64], figure: Figure | None = None) -> Figure:
+def Imshow_Preset(image: NDArray[np.float64], **kwargs) -> Figure:
     """
     Preset with a single Imshow axis
 
@@ -100,33 +100,33 @@ def Imshow_Preset(image: NDArray[np.float64], figure: Figure | None = None) -> F
             Properly close the figure.
     """
 
-    if figure is None:
-        figure = plt.figure()
+    if ("figure" not in kwargs) or (kwargs["figure"] is None):
+        kwargs["figure"] = plt.figure()
 
-    imshow_axes = figure.gca()
+    imshow_axes = kwargs["figure"].gca()
 
-    imshow_image = imshow_axes.imshow(image)
+    imshow_image = imshow_axes.imshow(image, **kwargs)
     imshow_axes.invert_yaxis()
 
     # -----------------------------------------------------------------------------------------------------------------
-    figure.get_Axes = figure.get_axes
+    kwargs["figure"].get_Axes = kwargs["figure"].get_axes
     # -----------------------------------------------------------------------------------------------------------------
 
     # -----------------------------------------------------------------------------------------------------------------
     def _get_AxesImage() -> AxesImage:
         return imshow_image
 
-    figure.get_AxesImage = _get_AxesImage
+    kwargs["figure"].get_AxesImage = _get_AxesImage
     # -----------------------------------------------------------------------------------------------------------------
 
     # -----------------------------------------------------------------------------------------------------------------
     def _Close():
-        plt.close(figure)
+        plt.close(kwargs["figure"])
 
-    figure.Close = _Close
+    kwargs["figure"].Close = _Close
     # -----------------------------------------------------------------------------------------------------------------
 
-    return figure
+    return kwargs["figure"]
 
 
 def _complex_to_plot_abs_arg(zdata: NDArray[np.complex64], abs_min: float | None = None, abs_max: float | None = None) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
