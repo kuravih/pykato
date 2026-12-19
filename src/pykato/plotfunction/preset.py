@@ -251,6 +251,12 @@ def Imshow_Colorbar_Preset(image: np.ndarray, figure: Figure | None = None) -> F
         set_cmap_name(value: str, bad: str | None = 'black', over: str | None = None):
             Set colormap by name.
 
+        get_cmap_norm(): Normalize
+            Get colormap norm.
+
+        set_cmap_norm(value: Normalize):
+            Set colormap norm.
+
         get_image(): AxesImage
             Get imshow image.
 
@@ -269,7 +275,12 @@ def Imshow_Colorbar_Preset(image: np.ndarray, figure: Figure | None = None) -> F
 
     imshow_axes = figure.gca()
 
-    imshow_image = imshow_axes.imshow(image)
+    cmap = plt.cm.viridis.copy()
+    cmap.set_bad(color="black")
+
+    imshow_image = imshow_axes.imshow(image, cmap=cmap)
+    monkeypatch_AxesImage_cmap_name(imshow_image)
+    monkeypatch_AxesImage_cmap_norm(imshow_image)
     imshow_axes.invert_yaxis()
 
     divider = make_axes_locatable(imshow_axes)
@@ -297,6 +308,34 @@ def Imshow_Colorbar_Preset(image: np.ndarray, figure: Figure | None = None) -> F
         return imshow_image
 
     figure.get_image = _get_image
+    # -----------------------------------------------------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------------------------------------------------
+    def _get_cmap_name() -> str:
+        return imshow_image.get_cmap_name()
+
+    figure.get_cmap_name = _get_cmap_name
+    # -----------------------------------------------------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------------------------------------------------
+    def _set_cmap_name(*args, **kwargs) -> None:
+        imshow_image.set_cmap_name(*args, **kwargs)
+
+    figure.set_cmap_name = _set_cmap_name
+    # -----------------------------------------------------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------------------------------------------------
+    def _get_cmap_norm() -> Normalize:
+        return imshow_image.get_cmap_norm()
+
+    figure.get_cmap_norm = _get_cmap_norm
+    # -----------------------------------------------------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------------------------------------------------
+    def _set_cmap_norm(*args, **kwargs) -> None:
+        imshow_image.set_cmap_norm(*args, **kwargs)
+
+    figure.set_cmap_norm = _set_cmap_norm
     # -----------------------------------------------------------------------------------------------------------------
 
     # -----------------------------------------------------------------------------------------------------------------
